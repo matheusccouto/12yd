@@ -7,6 +7,11 @@ seasons of the kickers' leagues and keeps the matches with a penalty in
 them. Both skip anything already collected or already checked, so an
 interrupted run resumes where it stopped, and both write down what they
 could not get instead of swallowing it.
+
+Every command that talks to FotMob refuses to run until the caller names
+the written consent it relies on, with `--fotmob-consent`. FotMob's terms
+do not allow automated collection without that consent, so collecting has
+to be a decision someone states, not something that happens by inertia.
 """
 
 import json
@@ -345,8 +350,11 @@ def _fetch(  # noqa: PLR0913
                 entry["result"] = "no_shotmap" if plan.shootouts_only else "no_penalty"
                 summary.no_shotmap += plan.shootouts_only
                 summary.no_penalty += not plan.shootouts_only
-                store.record(entry)
                 if not plan.shootouts_only:
+                    # History drops empty matches, so this is their only
+                    # record. A shootout is stored below even without a
+                    # shotmap, and the record at the end is its one line.
+                    store.record(entry)
                     continue
             elif not match.penalties:
                 entry["result"] = "no_shotmap"
@@ -395,8 +403,45 @@ def cli() -> None:
     """FotMob scraper, aimed at shootouts."""
 
 
+def _fotmob_consent(command: Callable[..., None]) -> Callable[..., None]:
+    """Add the consent switch every network command carries."""
+    return click.option(
+        "--fotmob-consent",
+        default=None,
+        metavar="REFERENCE",
+        help=(
+            "Reference to FotMob's written consent for automated "
+            "collection, such as its date and where it is filed. "
+            "Without it the command refuses to make any request."
+        ),
+    )(command)
+
+
+def _require_consent(consent: str | None) -> None:
+    """
+    Refuse to contact FotMob unless the caller names written consent.
+
+    The code cannot verify the reference, and it does not pretend to.
+    What it can do is keep collection off by default, so nobody collects
+    six months from now just because a command was lying around. Call
+    this before building a client, so a refusal costs no request at all.
+    """
+    if consent and consent.strip():
+        return
+    msg = (
+        "Refusing to contact FotMob: this run named no written consent. "
+        "FotMob's terms do not allow automated collection without it. "
+        "Once that consent exists, rerun with "
+        "--fotmob-consent '<date and where the consent is filed>'. "
+        "--dry-run is not an exception, because a dry run still lists "
+        "seasons over the network."
+    )
+    raise click.ClickException(msg)
+
+
 def _options(command: Callable[..., None]) -> Callable[..., None]:
     options = [
+        _fotmob_consent,
         click.option(
             "--matches-path",
             type=click.Path(path_type=Path),
@@ -487,6 +532,7 @@ def _run(
     shootouts_only: bool,
     options: dict[str, Any],
 ) -> None:
+    _require_consent(options["fotmob_consent"])
     client = _client(options["cache_dir"], options["rate"], options["cache_hours"])
     store = Store(options["matches_path"], options["state_path"])
     if options["pilot"]:
@@ -546,12 +592,14 @@ def history(**options: Any) -> None:  # noqa: ANN401
 @click.option("--cache-hours", type=float, default=24.0)
 @click.option("--rate", type=float, default=1.0)
 @click.option("--timeout-minutes", type=int, default=15)
-def seasons(
+@_fotmob_consent
+def seasons(  # noqa: PLR0913
     output_path: Path,
     cache_dir: Path,
     cache_hours: float,
     rate: float,
     timeout_minutes: int,
+    fotmob_consent: str | None,
 ) -> None:
     """
     Refresh the catalog for the competitions in coverage.py, with country.
@@ -560,6 +608,7 @@ def seasons(
     Premier League exists, and it swallowed every league that failed.
     This one asks for the competitions we chose and names the failures.
     """
+    _require_consent(fotmob_consent)
     client = _client(cache_dir, rate, cache_hours)
     deadline = datetime.now(tz=UTC) + timedelta(minutes=timeout_minutes)
     catalog = {
@@ -610,6 +659,7 @@ def seasons(
 @click.option("--days", type=int, default=30, help="How far ahead to look.")
 @click.option("--tier", "tiers", type=int, multiple=True, default=(1, 2))
 @click.option("--competition", "competition_ids", type=int, multiple=True)
+@_fotmob_consent
 def upcoming(  # noqa: PLR0913
     cache_dir: Path,
     cache_hours: float,
@@ -617,6 +667,7 @@ def upcoming(  # noqa: PLR0913
     days: int,
     tiers: tuple[int, ...],
     competition_ids: tuple[int, ...],
+    fotmob_consent: str | None,
 ) -> None:
     """
     List future knockout fixtures, which is where a keeper's sheet starts.
@@ -627,6 +678,7 @@ def upcoming(  # noqa: PLR0913
     to come from each team's recent collected lineups, where team_id,
     starter and substitutions are now stored.
     """
+    _require_consent(fotmob_consent)
     client = _client(cache_dir, rate, cache_hours)
     now = datetime.now(tz=UTC)
     rows = []
@@ -678,6 +730,7 @@ def upcoming(  # noqa: PLR0913
 @click.option("--rate", type=float, default=1.0)
 @click.option("--workers", type=int, default=4)
 @click.option("--timeout-minutes", type=int, default=60)
+@_fotmob_consent
 def players(  # noqa: PLR0913
     matches_path: Path,
     output_path: Path,
@@ -686,8 +739,10 @@ def players(  # noqa: PLR0913
     rate: float,
     workers: int,
     timeout_minutes: int,
+    fotmob_consent: str | None,
 ) -> None:
     """Fetch profiles for kickers and keepers we do not have yet."""
+    _require_consent(fotmob_consent)
     client = _client(cache_dir, rate, cache_hours)
     deadline = datetime.now(tz=UTC) + timedelta(minutes=timeout_minutes)
     wanted = {
@@ -724,6 +779,35 @@ def players(  # noqa: PLR0913
     )
     for failure in failures[:20]:
         click.echo(f"  failed: {failure}", err=True)
+
+
+@cli.command("dedupe-state")
+@click.argument("state_path", type=click.Path(exists=True, path_type=Path))
+def dedupe_state(state_path: Path) -> None:
+    """
+    Remove exact duplicate lines from a state file. Local, no network.
+
+    A bug recorded shootouts without a shotmap twice, once on the way
+    through and once at the end, with the same timestamp on both lines.
+    Resume never noticed, because reading collapses by match id, but
+    counting lines inflated the pilot. Only exact duplicates go: a match
+    that errored on one run and was stored on the next keeps both lines,
+    because that history is real.
+    """
+    lines = [
+        line
+        for line in state_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    kept = list(dict.fromkeys(lines))
+    if len(kept) != len(lines):
+        temporary = state_path.with_suffix(".tmp")
+        temporary.write_text("\n".join(kept) + "\n", encoding="utf-8")
+        temporary.replace(state_path)
+    click.echo(
+        f"{len(lines)} lines, {len(lines) - len(kept)} exact duplicates "
+        f"removed, {len(kept)} kept",
+    )
 
 
 def _player(client: FotMob, player_id: int) -> tuple[int, Any, Exception | None]:

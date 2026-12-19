@@ -5,8 +5,20 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
 
+import pytest
+from click.testing import CliRunner
+
+from scripts import scraper
 from scripts.predict import FEATURES, prepare_features
-from scripts.scraper import Plan, Store, Summary, collect, recent_seasons, season_years
+from scripts.scraper import (
+    Plan,
+    Store,
+    Summary,
+    cli,
+    collect,
+    recent_seasons,
+    season_years,
+)
 from tests.synthetic import match_page
 from twelveyards.fotmob.client import Fixture, FotMob, Stats, parse_match
 from twelveyards.fotmob.coverage import HISTORY, SHOOTOUTS, Competition, select
@@ -268,3 +280,129 @@ def test_predict_reads_old_new_and_shotmap_less_rows(tmp_path: Path) -> None:
     assert len(train) == 5  # the 2025 kicks, now with history
     assert set(FEATURES) <= set(train.columns)
     assert not predict.empty
+
+
+def test_shootout_without_shotmap_or_events_records_state_once(
+    tmp_path: Path,
+) -> None:
+    """
+    Test the pilot's counting bug stays fixed.
+
+    A shootout with no shotmap and no shootout events was recorded on
+    the way through and again at the end, so the state file held 553
+    lines for 377 matches. Reading collapses by id, which hid it from
+    resume and from every test that built a dict from the lines.
+    """
+    client = FakeClient([fixture(1), fixture(2)], {1: "empty", 2: "full"})
+    store = Store(tmp_path / "matches.jsonl", tmp_path / "state.jsonl")
+    summary = run(client, store)
+
+    lines = (tmp_path / "state.jsonl").read_text(encoding="utf-8").splitlines()
+    assert [json.loads(line)["result"] for line in lines] == [
+        "no_shotmap",
+        "stored",
+    ]
+    assert summary.no_shotmap == 1
+    # The empty shootout is still stored, because dropping small-team
+    # cup ties would hide the selection bias.
+    assert summary.matches_stored == 2
+    assert store.is_settled(1)
+
+
+def _no_client(*_args: object) -> None:
+    msg = "a client was built without consent"
+    raise AssertionError(msg)
+
+
+@pytest.mark.parametrize(
+    "label",
+    ["shootouts", "shootouts-dry-run", "history", "seasons", "upcoming", "players"],
+)
+def test_network_commands_refuse_without_consent(
+    label: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Test that collection is off by default, dry runs included."""
+    monkeypatch.setattr(scraper, "_client", _no_client)
+    matches = tmp_path / "matches.jsonl"
+    matches.write_text("", encoding="utf-8")
+    commands = {
+        "shootouts-dry-run": ["shootouts", "--dry-run"],
+        "seasons": ["seasons", str(tmp_path / "seasons.jsonl")],
+        "players": ["players", str(matches), str(tmp_path / "players.jsonl")],
+    }
+    args = commands.get(label, [label])
+
+    result = CliRunner().invoke(cli, args)
+    blank = CliRunner().invoke(cli, [*args, "--fotmob-consent", "  "])
+
+    assert result.exit_code != 0
+    assert "no written consent" in result.output
+    assert "--fotmob-consent" in result.output
+    assert blank.exit_code != 0
+
+
+def test_a_named_consent_lets_the_run_through(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Test that the switch opens on an explicit reference, and only then."""
+    client = FakeClient([fixture(1)], {1: "full"})
+    monkeypatch.setattr(scraper, "_client", lambda *_args: client)
+
+    result = CliRunner().invoke(
+        cli,
+        [
+            "shootouts",
+            "--fotmob-consent",
+            "invented reference for this test",
+            "--competition",
+            "132",
+            "--season",
+            "2024/2025",
+            "--matches-path",
+            str(tmp_path / "matches.jsonl"),
+            "--state-path",
+            str(tmp_path / "state.jsonl"),
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert client.asked == [1]
+    assert "matches stored 1" in result.output
+
+
+def test_dedupe_state_removes_only_exact_duplicates(tmp_path: Path) -> None:
+    """Test the local repair for the pilot's state file, on invented rows."""
+    duplicate = json.dumps(
+        {"kind": "match", "id": 1, "result": "no_shotmap", "at": "2026-01-01"},
+    )
+    errored = json.dumps(
+        {"kind": "match", "id": 2, "result": "error", "at": "2026-01-01"},
+    )
+    stored = json.dumps(
+        {"kind": "match", "id": 2, "result": "stored", "at": "2026-01-02"},
+    )
+    competition = json.dumps(
+        {"kind": "competition", "id": 132, "result": "error", "at": "2026-01-01"},
+    )
+    state = tmp_path / "scrape_state.jsonl"
+    rows = [duplicate, errored, duplicate, stored, competition, ""]
+    state.write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+    result = CliRunner().invoke(cli, ["dedupe-state", str(state)])
+
+    assert result.exit_code == 0, result.output
+    assert "1 exact duplicates removed, 4 kept" in result.output
+    # Match 2 keeps both lines: an error and then a success is history,
+    # not a duplicate.
+    assert state.read_text(encoding="utf-8").splitlines() == [
+        duplicate,
+        errored,
+        stored,
+        competition,
+    ]
+    # A clean file is left alone.
+    again = CliRunner().invoke(cli, ["dedupe-state", str(state)])
+    assert "0 exact duplicates removed" in again.output
