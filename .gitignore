@@ -222,3 +222,11 @@ __marimo__/
 .streamlit/secrets.toml
 .playwright-cli/
 .playwright/
+
+# Collected data is private and never published. The response cache and
+# every new collection live here; the tracked data/*.jsonl files predate
+# that decision and stay untouched until Matheus decides what to do
+# with the history.
+data/fotmob_cache/
+data/private/
+data/scrape_state.jsonl
