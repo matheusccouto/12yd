@@ -223,10 +223,8 @@ __marimo__/
 .playwright-cli/
 .playwright/
 
-# Collected data is private and never published. The response cache and
-# every new collection live here; the tracked data/*.jsonl files predate
-# that decision and stay untouched until Matheus decides what to do
-# with the history.
-data/fotmob_cache/
-data/private/
-data/scrape_state.jsonl
+# Collected data is private and lives in the couto/12yd dataset on
+# Hugging Face (scripts/dataset.py), never in git. The tracked
+# data/*.jsonl files predate that decision; the history rewrite that
+# removes them is Matheus's to run.
+data/
