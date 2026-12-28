@@ -1,55 +1,82 @@
-name: scrape-and-predict
+name: collect
+
+# Manual only. Collection needs FotMob's written consent, named in the
+# fotmob_consent input, and the private dataset lives on Hugging Face,
+# never in git. Nothing here commits data.
 
 on:
-  schedule:
-    - cron: "0 3 * * 2"
   workflow_dispatch:
+    inputs:
+      fotmob_consent:
+        description: "Reference to FotMob's written consent (date and where it is filed)"
+        required: true
+        type: string
+      pilot:
+        description: "The 18 pilot competitions, two seasons each"
+        type: boolean
+        default: false
+      seasons_back:
+        description: "Seasons per competition when not running the pilot"
+        default: "6"
+      history:
+        description: "Also walk the kickers' leagues whole"
+        type: boolean
+        default: true
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  scrape-and-predict:
+  collect:
     runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      FOTMOB_CONSENT: ${{ inputs.fotmob_consent }}
     steps:
       - uses: actions/checkout@v7
 
-      - run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+      - name: Require the Hugging Face secret
+        run: |
+          if [ -z "$HF_TOKEN" ]; then
+            echo "::error::Secret HF_TOKEN is missing. Create it in Settings > Secrets and variables > Actions with a token that can write the private couto/12yd dataset."
+            exit 1
+          fi
 
       - uses: astral-sh/setup-uv@v7
         with:
           version: "latest"
 
-      - run: uv sync --no-dev
+      - name: Pull the private dataset
+        run: uv run --python 3.13 scripts/dataset.py pull
 
-      - run: uv run scripts/scraper.py seasons data/seasons.jsonl --timeout-minutes 15
+      - name: Shootouts
+        run: |
+          uv run --python 3.13 scripts/scraper.py shootouts \
+            --matches-path data/private/matches.jsonl \
+            --state-path data/private/scrape_state.jsonl \
+            --seasons-back "${{ inputs.seasons_back }}" \
+            --timeout-minutes 120 \
+            --fotmob-consent "$FOTMOB_CONSENT" \
+            ${{ inputs.pilot && '--pilot' || '' }}
 
-      - run: |
-          git add data/seasons.jsonl
-          git commit -m "[skip ci] refresh scraped seasons" || true
-          git push
+      - name: History leagues
+        if: inputs.history
+        run: |
+          uv run --python 3.13 scripts/scraper.py history \
+            --matches-path data/private/matches.jsonl \
+            --state-path data/private/scrape_state.jsonl \
+            --seasons-back "${{ inputs.seasons_back }}" \
+            --timeout-minutes 180 \
+            --fotmob-consent "$FOTMOB_CONSENT"
 
-      - run: uv run scripts/scraper.py matches data/seasons.jsonl data/matches.jsonl --timeout-minutes 180
+      - name: Players
+        run: |
+          uv run --python 3.13 scripts/scraper.py players \
+            data/private/matches.jsonl data/players.jsonl \
+            --timeout-minutes 60 \
+            --fotmob-consent "$FOTMOB_CONSENT"
 
-      - run: |
-          git add data/matches.jsonl
-          git commit -m "[skip ci] refresh scraped matches" || true
-          git push
-
-      - run: uv run scripts/scraper.py players data/matches.jsonl data/players.jsonl --timeout-minutes 180
-
-      - run: |
-          git add data/players.jsonl
-          git commit -m "[skip ci] refresh scraped players" || true
-          git push
-
-      - run: uv run scripts/predict.py
-        env:
-          PRIOR_LABS_API_KEY: ${{ secrets.PRIOR_LABS_API_KEY }}
-
-      - run: |
-          git add data/predictions.jsonl
-          git commit -m "[skip ci] refresh predictions" || true
-          git push
+      - name: Push the private dataset
+        if: always()
+        run: uv run --python 3.13 scripts/dataset.py push
